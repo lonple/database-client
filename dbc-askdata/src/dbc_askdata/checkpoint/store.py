@@ -14,6 +14,7 @@ log = logging.getLogger(__name__)
 # 可恢复字段（勿存 authorization 等敏感头）
 CHECKPOINT_KEYS = (
     "question",
+    "resolved_question",
     "workspace_id",
     "connection_id",
     "database",

@@ -151,6 +151,7 @@ tests/test_eval_metrics.py
 tests/test_eval_retired_categories.py
 tests/test_eval_sql_alias.py
 tests/test_eval_table_select.py
+tests/test_followup_context.py
 tests/test_general_knowledge_query.py
 tests/test_hitl_promote_merge.py
 tests/test_hitl_prompt.py
