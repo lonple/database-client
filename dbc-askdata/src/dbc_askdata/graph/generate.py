@@ -50,6 +50,7 @@ _BUILD_EXCLUDE_TOOLS = {"search_catalog", "list_connections"}
 
 class GraphState(TypedDict, total=False):
     question: str
+    resolved_question: str
     workspace_id: int
     connection_id: int
     database: str
@@ -300,6 +301,10 @@ async def run_generate_graph(
         await progress("正在判断意图并抽取实体…")
         timer = ScopeTimer()
         if s.get("hitl_resolution"):
+            if s.get("interrupted_node") == "intent_gate":
+                confirmation = hitl_for_sql_prompt(s.get("hitl_resolution")) or {}
+                s["resolved_question"] = str(confirmation.get("text") or s.get("question") or "")
+                s.pop("table_intent", None)
             s["intent_gate"] = "DATA"
             await progress("意图门闩：DATA（HITL 续跑，跳过闲聊判定）")
             graph_ms = timer.exclusive_ms()
@@ -366,6 +371,7 @@ async def run_generate_graph(
         content = (resp.get("message") or {}).get("content") or "{}"
         reason = ""
         entity_pairs: list[dict[str, str]] = []
+        data: dict[str, Any] = {}
         try:
             data = json.loads(content[content.find("{") : content.rfind("}") + 1])
             gate = str(data.get("gate") or "DATA").upper()
@@ -376,18 +382,31 @@ async def run_generate_graph(
             gate = "DATA"
             reason = "parse_fallback"
             entity_pairs = []
+            data = {}
         if gate not in ("CHAT", "DATA"):
             gate = "DATA"
         if gate == "CHAT":
             entity_pairs = []
         s["intent_gate"] = gate  # type: ignore[assignment]
+        resolved = q
+        if gate == "DATA" and data.get("relation") == "FOLLOWUP" and recent_qs:
+            complete_question = data.get("resolved_question")
+            if isinstance(complete_question, str) and complete_question.strip():
+                resolved = complete_question.strip()
+        s["resolved_question"] = resolved
+        if gate == "DATA" and data.get("relation") == "FOLLOWUP" and not recent_qs:
+            _mark_hitl(s, "intent_gate")
+            s["hitl_kind"] = "SCOPE"
+            s["hitl_question"] = "无法确定这次追问承接的查询，请补充要统计的对象、条件和维度。"
         if gate == "CHAT":
             s["route"] = "CHAT"
             s["table_intent"] = _table_intent_from_pairs([], question=q, source="gate_chat")
         else:
             s["table_intent"] = _table_intent_from_pairs(
-                entity_pairs, question=q, source="gate_llm"
+                entity_pairs, question=resolved, source="gate_llm"
             )
+        if resolved != q:
+            await progress(f"结合历史用户问题解析追问：{resolved}")
         await spans.record(
             session,
             phase="generate",
@@ -404,6 +423,7 @@ async def run_generate_graph(
                 "merged_entity_extract": True,
                 "entity_count": len(entity_pairs),
                 "entities": entity_pairs[:12],
+                "resolved_question": resolved,
                 **build_llm_rounds_meta(
                     messages=gate_messages,
                     response=resp.get("message"),
@@ -452,7 +472,7 @@ async def run_generate_graph(
     async def gather_context(s: GraphState) -> GraphState:
         """查数路径：复用门闩已抽实体（缺省才补抽）→ 找表 + 库通用知识。"""
         graph_timer = ScopeTimer()
-        q = str(s.get("question") or "")
+        q = str(s.get("resolved_question") or s.get("question") or "")
         existing = s.get("table_intent") if isinstance(s.get("table_intent"), dict) else {}
         source = str(existing.get("source") or "")
         reuse_gate = source in ("gate_llm", "gate_chat", "short_greeting")
@@ -563,7 +583,7 @@ async def run_generate_graph(
                 connection_id=s["connection_id"],
                 database=s.get("database"),
                 schema=s.get("schema"),
-                question=str(s.get("question") or ""),
+                question=q,
                 entity_pairs=entity_pairs,
                 top_k=5,
             )
@@ -836,7 +856,7 @@ async def run_generate_graph(
         return s
 
     def _session_prefix(s: GraphState) -> list[dict[str, Any]]:
-        # 近窗已确认样本带入 QUERY 生成
+        # 保持既有规则：用户问句可带入；历史表仅来自点击有用的样本。
         return build_session_prefix_messages(
             route=s.get("route") or "QUERY",
             recent_turns=s.get("recent_turns"),
@@ -948,7 +968,8 @@ async def run_generate_graph(
             if isinstance(r, dict)
         ][:40]
         user_payload: dict[str, Any] = {
-            "question": s.get("question"),
+            "question": s.get("resolved_question") or s.get("question"),
+            "original_question": s.get("question"),
             "catalog_tables": catalog_tables,
             "table_relations": table_relations,
             "workspace_id": s["workspace_id"],
@@ -1283,6 +1304,8 @@ async def run_generate_graph(
         return s
 
     def after_gate(s: GraphState) -> str:
+        if s.get("needs_hitl"):
+            return "hitl"
         gate = s.get("intent_gate") or "DATA"
         if gate == "CHAT":
             log.info("after_gate session_id=%s next=chat", sid)
@@ -1363,7 +1386,7 @@ async def run_generate_graph(
     g.add_conditional_edges(
         "intent_gate",
         after_gate,
-        {"chat": "chat_reply", "gather": "gather_context"},
+        {"chat": "chat_reply", "gather": "gather_context", "hitl": "hitl"},
     )
     g.add_conditional_edges(
         "gather_context",
